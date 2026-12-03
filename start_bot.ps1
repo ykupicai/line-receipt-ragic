@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = "SilentlyContinue"
-$dir = "C:\Users\user\Documents\Claude\Projects\報帳工具\line-receipt-ragic\line-receipt-ragic"
+$dir = $PSScriptRoot   # 以腳本所在資料夾為準(專案改名/搬移後仍可用)
 Set-Location $dir
 $uvicorn = "$dir\.venv\Scripts\uvicorn.exe"
 $ngrok   = "C:\Users\user\AppData\Local\Microsoft\WinGet\Links\ngrok.exe"

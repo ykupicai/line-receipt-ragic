@@ -11,8 +11,9 @@
 目前選用 LINE 收圖(非技術同事手機都有);Discord 也評估過,中段與結尾的程式一樣。
 
 ## 目錄結構與檔案位置(2026-10-14 補記)
-- 專案是**雙層巢狀**:本檔所在的 `報帳工具\` 只有本檔、已停用的 `專案訂單查詢.xlsx`、子資料夾 `line-receipt-ragic\`;
-  **真正的程式在 `報帳工具\line-receipt-ragic\line-receipt-ragic\`**(下稱 `<code>`,`.venv` 也在這裡)。
+- 專案是**雙層巢狀**:本檔所在的專案根(下稱 `<專案根>`,目前資料夾名「報帳工具」,預定改名「報帳工具_expense-bot」)只有本檔、已停用的 `專案訂單查詢.xlsx`、子資料夾 `line-receipt-ragic\`;
+  **真正的程式在 `<專案根>\line-receipt-ragic\line-receipt-ragic\`**(下稱 `<code>`,`.venv` 也在這裡)。
+  腳本不再寫死專案路徑:`start_bot.ps1` 以 `$PSScriptRoot` 為準(2026-12-03 起),改名／搬移資料夾後,只需重建 `.venv`(其內含絕對路徑)。
 - `<code>\CLAUDE.md` 是本檔的舊副本(2026-09-04 14:29,少了最後的「結案回饋檢查」一節)。**以本檔為準**,改內容時不要只改那份。
 - 主要檔案:`server.py`(LINE webhook、Claude 辨識、問答狀態機)、`ragic.py`(專案清單、建單、追加、查單)、
   `ragic_fields.py`(欄位編號與科目清單)、`users.py`＋`users.json`(使用者身分)、`start_bot.ps1`/`restart_bot.ps1`、
@@ -90,7 +91,7 @@
   → 開機資料夾:%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\LineReceiptBot.vbs
 - 限制:這台電腦要保持**開機且已登入**才會服務(登入觸發)。要關機/免登入也跑 → 改 Windows 服務或小雲端主機。
 - 編碼雷:start_bot.ps1 必須存成 **UTF-8 帶 BOM**、VBS 存成 **UTF-16(Unicode)**,
-  否則 PS 5.1 / wscript 會用 Big5 誤讀中文路徑「報帳工具」導致啟動失敗。
+  否則 PS 5.1 / wscript 會用 Big5 誤讀中文路徑導致啟動失敗。
 - 手動重啟:跑 `restart_bot.ps1`(停 :8000 → start_bot.ps1 → 健康檢查,一鍵完成);
   日誌 uvicorn.out.log / ngrok.out.log。
 - **看門狗(自動復活)**:Windows 排程工作 `LineBotWatchdog`,每 3 分鐘以 wscript 跑開機資料夾的
@@ -280,6 +281,13 @@ Python 3.10+ / FastAPI + uvicorn / line-bot-sdk v3 / anthropic SDK / requests / 
 - **個人金鑰也會失效(2026-11-26 實例)**:`users.json` 內林哲安、張竣翔的個人 Ragic 金鑰讀 `data-inquiry/3` 回 0 筆(吳依珊 126、共用 36),
   症狀＝該使用者「搜尋不到專案」。處理:本人在 LINE 打「重新登記」到第④題貼新金鑰,或清空該人 `ragic_key` 暫用共用金鑰(只看得到共用帳號可見專案、建單掛共用帳號)。
   診斷腳本思路:對每個 `users.json` 的 `ragic_key` 呼叫 `ragic.get_projects(key)`(先清 `_proj_cache`)看筆數,別印出金鑰。
+
+## 改名「報帳工具」→「報帳工具_expense-bot」後的待辦(2026-12-03 清查,改名由使用者執行)
+`start_bot.ps1` 已改相對路徑。改名後仍須:① 重建 `<code>\.venv`(`python -m venv .venv`＋`pip install -r requirements.txt`);
+② 修 `ragicfill\claude_code_migration\ragic_fill_api.py` 第 46 行 `ENV_PATH`(指向本專案 `.env`;注意 `.env` 已不放 Claude/Ragic 金鑰);
+③ 修 `~/.claude\commands\sync-docs.md` 的檔案路徑;④ 修 `~/.claude\settings.local.json` 內第 155、162、163 行附近的舊路徑權限規則;
+⑤ 同步 `~/.claude\skills\ragic-api\references\yku-ragic.md`(第 4、67 行)與兩份 CLAUDE.md。NAS 容器與 GitHub 不受影響。
+Claude 以路徑命名的對話紀錄資料夾會變成新的一份(舊歷史不會自動帶過去)。
 
 ## 給接手者的第一個任務
 先讀 `<code>\server.py`(收圖、辨識、問答、確認流程)與 `<code>\ragic.py`(Ragic 寫入,單張單據 = 一列明細)。
