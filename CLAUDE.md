@@ -11,7 +11,7 @@
 目前選用 LINE 收圖(非技術同事手機都有);Discord 也評估過,中段與結尾的程式一樣。
 
 ## 目錄結構與檔案位置(2026-10-14 補記)
-- 專案是**雙層巢狀**:本檔所在的專案根(下稱 `<專案根>`,目前資料夾名「報帳工具」,預定改名「報帳工具_expense-bot」)只有本檔、已停用的 `專案訂單查詢.xlsx`、子資料夾 `line-receipt-ragic\`;
+- 專案是**雙層巢狀**:本檔所在的專案根(下稱 `<專案根>`,資料夾名「報帳工具_expense-bot」,2026-12-03 由「報帳工具」改名)只有本檔、已停用的 `專案訂單查詢.xlsx`、子資料夾 `line-receipt-ragic\`;
   **真正的程式在 `<專案根>\line-receipt-ragic\line-receipt-ragic\`**(下稱 `<code>`,`.venv` 也在這裡)。
   腳本不再寫死專案路徑:`start_bot.ps1` 以 `$PSScriptRoot` 為準(2026-12-03 起),改名／搬移資料夾後,只需重建 `.venv`(其內含絕對路徑)。
 - `<code>\CLAUDE.md` 是本檔的舊副本(2026-09-04 14:29,少了最後的「結案回饋檢查」一節)。**以本檔為準**,改內容時不要只改那份。
@@ -282,12 +282,16 @@ Python 3.10+ / FastAPI + uvicorn / line-bot-sdk v3 / anthropic SDK / requests / 
   症狀＝該使用者「搜尋不到專案」。處理:本人在 LINE 打「重新登記」到第④題貼新金鑰,或清空該人 `ragic_key` 暫用共用金鑰(只看得到共用帳號可見專案、建單掛共用帳號)。
   診斷腳本思路:對每個 `users.json` 的 `ragic_key` 呼叫 `ragic.get_projects(key)`(先清 `_proj_cache`)看筆數,別印出金鑰。
 
-## 改名「報帳工具」→「報帳工具_expense-bot」後的待辦(2026-12-03 清查,改名由使用者執行)
-`start_bot.ps1` 已改相對路徑。改名後仍須:① 重建 `<code>\.venv`(`python -m venv .venv`＋`pip install -r requirements.txt`);
-② 修 `ragicfill\claude_code_migration\ragic_fill_api.py` 第 46 行 `ENV_PATH`(指向本專案 `.env`;注意 `.env` 已不放 Claude/Ragic 金鑰);
-③ 修 `~/.claude\commands\sync-docs.md` 的檔案路徑;④ 修 `~/.claude\settings.local.json` 內第 155、162、163 行附近的舊路徑權限規則;
-⑤ 同步 `~/.claude\skills\ragic-api\references\yku-ragic.md`(第 4、67 行)與兩份 CLAUDE.md。NAS 容器與 GitHub 不受影響。
-Claude 以路徑命名的對話紀錄資料夾會變成新的一份(舊歷史不會自動帶過去)。
+## 改名「報帳工具」→「報帳工具_expense-bot」(2026-12-07 已全部完成)
+`start_bot.ps1` 相對路徑、`.venv` 重建、`ragic_fill_api.py`(已改讀自己資料夾的 `.env`/使用者變數)、
+`~/.claude\commands\sync-docs.md`、`~/.claude\settings.local.json` 的權限規則路徑、`yku-ragic.md`、兩份 CLAUDE.md 皆已更新。NAS 容器與 GitHub 不受影響。
+Claude 以路徑命名的對話紀錄資料夾是新的一份(舊歷史不會自動帶過去)。
+
+## 草稿編輯(2026-12-07,commit edd869d;尚待 NAS 部署後以 LINE 實測)
+確認前可修正「待確認草稿」(只改記憶體,不動已寫入 Ragic 的單):
+「修改明細」列清單;「改第 N 筆金額/科目/摘要 值」(科目/摘要僅代墊款)、「移除第 N 筆」、「全部科目 科目名」(代墊款批次)。
+代墊款缺科目或摘要時「確認」會被擋;草稿有明細時「取消」需再點「放棄整份草稿」(`_discard_requested`)。
+金額顯示統一走 `_money()`(240.0 → 240)。離線測試腳本思路:直接呼叫 `server._draft_command` 驗證,不碰 LINE/Ragic。
 
 ## 給接手者的第一個任務
 先讀 `<code>\server.py`(收圖、辨識、問答、確認流程)與 `<code>\ragic.py`(Ragic 寫入,單張單據 = 一列明細)。
