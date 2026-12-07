@@ -287,7 +287,7 @@ Python 3.10+ / FastAPI + uvicorn / line-bot-sdk v3 / anthropic SDK / requests / 
 `~/.claude\commands\sync-docs.md`、`~/.claude\settings.local.json` 的權限規則路徑、`yku-ragic.md`、兩份 CLAUDE.md 皆已更新。NAS 容器與 GitHub 不受影響。
 Claude 以路徑命名的對話紀錄資料夾是新的一份(舊歷史不會自動帶過去)。
 
-## 草稿編輯(2026-12-07,commit edd869d;尚待 NAS 部署後以 LINE 實測)
+## 草稿編輯(2026-12-07,commit edd869d;2026-12-07 已部署 NAS 並以 LINE 實測正常)
 確認前可修正「待確認草稿」(只改記憶體,不動已寫入 Ragic 的單):
 「修改明細」列清單;「改第 N 筆金額/科目/摘要 值」(科目/摘要僅代墊款)、「移除第 N 筆」、「全部科目 科目名」(代墊款批次)。
 代墊款缺科目或摘要時「確認」會被擋;草稿有明細時「取消」需再點「放棄整份草稿」(`_discard_requested`)。
