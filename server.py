@@ -10,6 +10,7 @@ import json
 import threading
 import traceback
 import time
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from fastapi import FastAPI, Request, HTTPException
 from dotenv import load_dotenv
@@ -135,12 +136,22 @@ def _mode_buttons() -> QuickReply:
     ])
 
 
-def _confirm_buttons() -> QuickReply:
-    """填寫中:確認或取消。"""
-    return QuickReply(items=[
-        QuickReplyItem(action=MessageAction(label="✅ 確認", text="確認")),
-        QuickReplyItem(action=MessageAction(label="✖️ 取消", text="取消")),
-    ])
+def _confirm_buttons(user_id: str) -> QuickReply:
+    """顯示當下可執行的草稿操作。"""
+    if user_id in _discard_requested:
+        return QuickReply(items=[
+            QuickReplyItem(action=MessageAction(label="放棄整份草稿", text="放棄整份草稿")),
+            QuickReplyItem(action=MessageAction(label="繼續填寫", text="繼續填寫")),
+        ])
+    actions = []
+    if pending.get(user_id):
+        if _draft_can_submit(user_id):
+            actions.append(MessageAction(label="✅ 確認", text="確認"))
+        actions.append(MessageAction(label="修改明細", text="修改明細"))
+        if mode.get(user_id) == "advance" and len(pending[user_id]) > 1:
+            actions.append(MessageAction(label="批次科目", text="批次科目"))
+    actions.append(MessageAction(label="✖️ 取消", text="取消"))
+    return QuickReply(items=[QuickReplyItem(action=a) for a in actions])
 
 
 def _cancel_button() -> QuickReply:
@@ -157,7 +168,7 @@ def _buttons_for(user_id: str | None):
     if user_id in awaiting_no:
         return _cancel_button()        # 等待輸入追加單號:只給取消
     if _in_entry(user_id):
-        return _confirm_buttons()      # 已選模式、填寫中:確認/取消
+        return _confirm_buttons(user_id)
     return _mode_buttons()             # 閒置:選 出差/代墊款/追加
 
 
@@ -279,12 +290,17 @@ QUESTIONS = {
 SKIP_WORDS = {"跳過", "略過", "免", "無", "不用", "沒有", "skip", "Skip", "SKIP"}
 
 
+def _money(d: dict) -> str:
+    """金額顯示:整數不帶小數(240.0 → 240);缺值顯示 ?。"""
+    return str(_dm_amt(d)) if (d.get("小計") or d.get("單價")) else "?"
+
+
 def _summary_line(data: dict) -> str:
     """單張單據的一行摘要,給累積清單顯示用。"""
     r = ""
     if data.get("起點") or data.get("終點"):
         r = f"{data.get('起點') or ''}→{data.get('終點') or ''}".strip("→")
-    return f"{data.get('類別') or '?'} {r} ${data.get('小計') or data.get('單價') or '?'}".strip()
+    return f"{data.get('類別') or '?'} {r} ${_money(data)}".strip()
 
 
 def _clear(user_id: str):
@@ -293,6 +309,7 @@ def _clear(user_id: str):
         d.pop(user_id, None)
     active_entry.discard(user_id)
     awaiting_no.discard(user_id)
+    _discard_requested.discard(user_id)
 
 
 def _status(user_id: str) -> str:
@@ -347,19 +364,24 @@ def _travel_add_photo(user_id: str, data: dict) -> str:
 DM_SUBJECT_HINT = "油資 / 郵寄 / 內部餐 / 餐會 / 福利旅遊 / 健檢 / 公務車 / 特支"
 
 
-def _dm_amt(d: dict) -> int:
+def _dm_amt(d: dict) -> Decimal:
     v = d.get("小計") or d.get("單價") or 0
     try:
-        return int(float(v))
-    except (TypeError, ValueError):
-        return 0
+        amount = Decimal(str(v))
+        if not amount.is_finite():
+            return Decimal(0)
+        if amount == amount.to_integral_value():
+            return amount.quantize(Decimal(1))  # 240.0 → 240,顯示不帶小數
+        return amount
+    except (InvalidOperation, ValueError):
+        return Decimal(0)
 
 
 MEMO_SAME = {"同上", "沿用", "同品名", "一樣", "同"}
 
 
 def _dm_summary(item: dict) -> str:
-    s = f"{item.get('品名') or '?'} ${item.get('小計') or item.get('單價') or '?'}"
+    s = f"{item.get('品名') or '?'} ${_money(item)}"
     if item.get("科目"):
         s += f" / {item['科目']}"
     if item.get("摘要"):
@@ -384,7 +406,7 @@ def _next_no_memo(user_id: str):
 def _dm_subject_question(user_id: str, idx: int) -> str:
     it = pending[user_id][idx]
     return (f"第 {idx + 1} 筆({it.get('品名') or '?'} "
-            f"${it.get('小計') or it.get('單價') or '?'})的【科目】?\n"
+            f"${_money(it)})的【科目】?\n"
             f"打關鍵字即可,常用:{DM_SUBJECT_HINT}\n"
             "(其他科目也能比對,如 文具/電話/印刷/清潔/會費/廣告…;不確定可回「跳過」歸特支費)")
 
@@ -407,11 +429,11 @@ def _dm_confirm(user_id: str) -> str:
     tgt = append_target.get(user_id)
     if tgt:                                # 追加模式:顯示要追加到哪張單
         return (f"請核對(代墊款,追加到 {tgt['expense_no']}):\n明細({len(items)} 筆):\n{cart}\n"
-                f"合計:約 ${total}\n\n沒問題回【確認】追加,或回【取消】放棄。")
+                f"合計:約 ${total}\n\n可回「修改明細」更正，或「確認」追加。")
     proj = project.get(user_id) or RF.DM_DEFAULT_PROJECT + "(預設)"
     return (f"請核對(代墊款):\n明細({len(items)} 筆):\n{cart}\n"
             f"專案/用途:{proj}\n合計:約 ${total}\n\n"
-            "沒問題回【確認】送出;要改專案可打「專案 …」,或回【取消】重來。")
+            "回「修改明細」可更正單筆；要改專案可打「專案 …」。核對後回「確認」送出。")
 
 
 def _dm_advance_to_next(user_id: str) -> str:
@@ -457,6 +479,9 @@ def _advance_add_photo(user_id: str, data: dict) -> str:
         step[user_id] = "dm_project"           # 第一張 → 先問專案
         return "代墊款模式。" + head + _dm_project_question()
     if st in ("dm_project", "dm_subject", "dm_memo"):
+        # 第一次提示已在上一則送出。補傳只回短收據，不重複刷同一題。
+        if n > 1:
+            return head.rstrip() + f"（草稿共 {n} 筆）"
         return head + _dm_ask_current(user_id)
     return head + _dm_advance_to_next(user_id)  # ready 後又加單 → 問該筆科目
 
@@ -527,6 +552,8 @@ def _append_add_photo(user_id: str, data: dict) -> str:
         items.append(data)
         head = f"已加入第 {len(items)} 筆:{_dm_summary(data)}\n\n"
         if step.get(user_id) in ("dm_subject", "dm_memo"):
+            if len(items) > 1:
+                return head.rstrip() + f"（草稿共 {len(items)} 筆）"
             return head + _dm_ask_current(user_id)
         return head + _dm_advance_to_next(user_id)   # 直接問科目(不問專案,表頭已存在)
     items = pending.setdefault(user_id, [])
@@ -593,6 +620,136 @@ def _dm_handle_answer(user_id: str, text: str) -> str:
     return "已就緒。回【確認】送出、或【取消】重來。"
 
 
+
+_DRAFT_EDIT_RE = re.compile(r"改\s*(?:第\s*)?(\d{1,4})\s*筆?\s*(金額|科目|摘要)\s*(?:[：:]\s*|\s+)(.+)")
+_DRAFT_REMOVE_RE = re.compile(r"移除\s*(?:第\s*)?(\d{1,4})\s*筆?")
+_DRAFT_BATCH_RE = re.compile(r"(?:全部科目|批次科目)\s*(?:[：:]\s*|\s+)(.+)")
+_discard_requested: set[str] = set()
+
+
+def _draft_edit_help(user_id: str) -> str:
+    is_advance = mode.get(user_id) == "advance"
+    summary = _dm_summary if is_advance else _summary_line
+    items = pending.get(user_id, [])
+    if not items:
+        return "目前沒有待確認的草稿明細。這裡不會修改已寫入 Ragic 的單據。"
+    rows = "\n".join(f"{i}. {summary(item)}" for i, item in enumerate(items, 1))
+    examples = "「改第 1 筆金額 240」、「移除第 2 筆」"
+    if is_advance:
+        examples += "、「改第 1 筆科目 特支」、「改第 1 筆摘要 停車費」"
+    return f"目前草稿（{len(items)} 筆）：\n{rows}\n\n例如：{examples}。"
+
+
+def _draft_after_change(user_id: str) -> str:
+    if not pending.get(user_id):
+        if mode.get(user_id) == "advance" and step.get(user_id) != "dm_project":
+            step[user_id] = "dm_subject"
+        return "草稿沒有單據了。可再傳照片；要退出請回「取消」。"
+    if mode.get(user_id) != "advance":
+        tgt = append_target.get(user_id)
+        if tgt:
+            rows = "\n".join(f"{i}. {_summary_line(item)}"
+                             for i, item in enumerate(pending[user_id], 1))
+            return f"待追加到 {tgt['expense_no']}：\n{rows}\n\n核對後回「確認」。"
+        return _ask_current(user_id)
+    if step.get(user_id) == "dm_project":
+        return _dm_project_question()
+    return _dm_advance_to_next(user_id)
+
+
+def _draft_match_subject(query: str) -> tuple[str | None, str]:
+    cands, chosen = ragic.match_subject(query.strip())
+    if chosen:
+        return chosen, ""
+    if cands:
+        return None, "找到多個相近科目，請用完整名稱再試：\n" + "\n".join(cands)
+    return None, f"找不到這個科目。可試：{DM_SUBJECT_HINT}。"
+
+
+def _draft_command(user_id: str, text: str) -> str | None:
+    """只修改待確認的單據；任何更正都不存入 Ragic，直到確認。"""
+    if text == "修改明細":
+        return _draft_edit_help(user_id)
+    match = _DRAFT_EDIT_RE.fullmatch(text)
+    remove = _DRAFT_REMOVE_RE.fullmatch(text)
+    batch = _DRAFT_BATCH_RE.fullmatch(text)
+    if text not in ("全部科目", "批次科目") and not (match or remove or batch):
+        return None
+    items = pending.get(user_id, [])
+    if not items:
+        return _draft_edit_help(user_id)
+
+    is_advance = mode.get(user_id) == "advance"
+    if batch or text in ("全部科目", "批次科目"):
+        if not is_advance:
+            return "批次科目只適用於代墊款草稿。"
+        if not batch:
+            return (f"要把草稿的 {len(items)} 筆設為同一科目，請回「全部科目 特支」"
+                    "（把「特支」換成你要的科目）。原有摘要會保留；未填的會沿用辨識品名。")
+        chosen, problem = _draft_match_subject(batch[1])
+        if not chosen:
+            return problem
+        missing = 0
+        for item in items:
+            item["科目"] = chosen
+            if not item.get("摘要") and item.get("品名"):
+                item["摘要"] = item["品名"]
+                missing += 1
+        result = f"已將目前 {len(items)} 筆的科目設為「{chosen}」。"
+        if missing:
+            result += f"{missing} 筆空白摘要已帶入辨識品名，送出前可修改。"
+        return result + "\n\n" + _draft_after_change(user_id)
+
+    idx = int((match or remove)[1]) - 1
+    if not 0 <= idx < len(items):
+        return f"草稿目前有 {len(items)} 筆，請輸入清單上的筆號。"
+    if remove:
+        del items[idx]
+        return f"已移除草稿第 {idx + 1} 筆，未變更 Ragic。\n\n" + _draft_after_change(user_id)
+
+    field, value = match[2], match[3].strip()
+    item = items[idx]
+    if not value:
+        return "請填入要更正的內容。"
+    if field == "金額":
+        value = value.removeprefix("$").strip()
+        if not re.fullmatch(r"(?:[0-9]{1,9}|[0-9]{1,3}(?:,[0-9]{3}){1,2})(?:\.[0-9]{1,2})?", value):
+            return "請輸入正確金額，例如「改第 1 筆金額 1,350」。"
+        total = Decimal(value.replace(",", ""))
+        if total <= 0:
+            return "金額要大於 0。"
+        try:
+            count = Decimal(str(item.get("數量") or 1))
+            if not count.is_finite() or count <= 0:
+                raise ValueError
+        except (InvalidOperation, ValueError):
+            return "這筆的數量異常，請先核對原單據。"
+        item["小計"] = int(total) if total == int(total) else float(total)
+        item["單價"] = float((total / count).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        value = f"{total:f}"
+    elif not is_advance:
+        return "出差草稿可修改單據金額或移除明細；科目和摘要指令僅適用於代墊款。"
+    elif field == "科目":
+        chosen, problem = _draft_match_subject(value)
+        if not chosen:
+            return problem
+        item[field] = value = chosen
+    else:
+        item[field] = value
+    return f"第 {idx + 1} 筆{field}已改為「{value}」。\n\n" + _draft_after_change(user_id)
+
+
+def _draft_can_submit(user_id: str) -> bool:
+    # 代墊必須完成專案（新單）、每筆科目及摘要；差旅維持原有送出方式。
+    items = pending.get(user_id, [])
+    return bool(items) and (
+        mode.get(user_id) != "advance" or (
+            step.get(user_id) != "dm_project" and
+            all(item.get("科目") and item.get("摘要") for item in items)
+        )
+    )
+
+
 def process_image(message_id: str, reply_token: str, user_id: str):
     print(f"[收到圖片] message_id={message_id} user_id={user_id}", flush=True)
     # 未登記身分 → 先請他登記(在下載/辨識之前擋下,不浪費 API)
@@ -622,6 +779,8 @@ def process_image(message_id: str, reply_token: str, user_id: str):
         else:
             # 保留原始照片位元組,確認時一併上傳到 Ragic 的「憑證上傳」附件欄
             data["_image"] = image_bytes
+            if user_id in _discard_requested:
+                _discard_requested.discard(user_id)  # 有新單據時，先前的放棄按鈕失效
             if user_id in append_target:
                 text = _append_add_photo(user_id, data)
             elif is_advance:
@@ -641,12 +800,16 @@ def process_image(message_id: str, reply_token: str, user_id: str):
 
 
 def write_to_ragic(reply_token: str, user_id: str):
+    if pending.get(user_id) and not _draft_can_submit(user_id):
+        reply(reply_token, "這份草稿還沒填完，尚未送出。\n\n" + _dm_ask_current(user_id), user_id)
+        return
     items = pending.pop(user_id, None)
     if not items:
         reply(reply_token, "目前沒有待確認的單據,請先傳照片。", user_id)
         return
     profile = users.get(user_id)
     if not profile:
+        pending[user_id] = items
         reply(reply_token, "你還沒登記身分,請先打「重新登記」完成登記再送出。", user_id)
         return
     is_advance = mode.get(user_id) == "advance"
@@ -778,21 +941,48 @@ def handle_text(event):
         ).start()
         return
 
-    # ---- 已登記 → 報帳流程 ----
+    # ---- 已登記 → 草稿操作優先，不會被當成科目或摘要 ----
+    if text == "放棄整份草稿":
+        if user_id in _discard_requested:
+            n = len(pending.get(user_id, []))
+            _clear(user_id)
+            msg = f"已放棄草稿（{n} 筆），未變更 Ragic。"
+        else:
+            msg = "還沒選擇放棄。要退出草稿請先回「取消」。"
+        reply(event.reply_token, msg, user_id)
+        return
+    was_discarding = user_id in _discard_requested
+    _discard_requested.discard(user_id)
+    if was_discarding and text == "繼續填寫":
+        reply(event.reply_token, "草稿已保留。\n\n" + _draft_after_change(user_id), user_id)
+        return
+
+    result = _draft_command(user_id, text)
+    if result is not None:
+        reply(event.reply_token, result, user_id)
+        return
+
     if text in ("確認", "确认", "OK", "ok", "Ok"):
-        if pending.get(user_id):
+        if _draft_can_submit(user_id):
             threading.Thread(
                 target=write_to_ragic,
                 args=(event.reply_token, user_id),
                 daemon=True,
             ).start()
+        elif pending.get(user_id):
+            reply(event.reply_token, "這份草稿還沒填完，尚未送出。\n\n" + _dm_ask_current(user_id), user_id)
         else:
             reply(event.reply_token, "目前沒有待確認的單據。請先選【出差】或【代墊款】再拍單據。", user_id)
     elif text == "取消":
-        had = pending.get(user_id)
-        _clear(user_id)
-        reply(event.reply_token,
-              f"已清除全部待確認資料(共 {len(had)} 筆明細)。" if had else "目前沒有待確認的資料。", user_id)
+        n = len(pending.get(user_id, []))
+        if n:
+            _discard_requested.add(user_id)
+            reply(event.reply_token,
+                  f"這份草稿有 {n} 筆。要清除請點「放棄整份草稿」；只想改一筆，可回「修改明細」。",
+                  user_id)
+        else:
+            _clear(user_id)
+            reply(event.reply_token, "目前沒有待確認的資料。", user_id)
     elif mode.get(user_id) == "advance":
         reply(event.reply_token, _dm_handle_answer(user_id, text), user_id)
     else:
