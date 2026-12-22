@@ -223,7 +223,7 @@ Python 3.10+ / FastAPI + uvicorn / line-bot-sdk v3 / anthropic SDK / requests / 
 - 目標表單含子表格「費用支出明細」(可多列),子表格欄位寫法與表頭不同,
   需參考 Ragic 文件「寫入 > 建立新資料」中的子表格範例。
 ### Claude API（辨識用）
-- model:`claude-sonnet-5-6`(2026-12-22 由 `claude-sonnet-4-6` 換用)。用 `claude.beta.messages.create`,
+- model:`claude-sonnet-5-6`(2026-12-22 由 `claude-sonnet-4-6` 換用,同日部署 NAS 並以 LINE 實測正常;重建時其他未鎖版本的套件也一併升級)。用 `claude.beta.messages.create`,
   `max_tokens=4000`(5.6 思考不能關、計入上限)、`output_config={"effort":"low"}`、`fallbacks="default"`
   (beta `server-side-fallback-2026-07-01`);`stop_reason` 非 `end_turn` 即報錯。`requirements.txt` 須 `anthropic>=2.16.0`。
   比較依據:16 張收據,每張 US$0.0071→0.0112、2.9→2.1 秒;腳本與結果在 `<專案根>\model_test\`(版控外)。
