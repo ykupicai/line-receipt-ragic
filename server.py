@@ -206,6 +206,7 @@ mode: dict[str, str] = {}
 active_entry: set = set()
 # 追加模式:user_id → {sheet, gid, attach, ragic_id, expense_no, mode, applicant, project}
 # 設定後,之後拍的單據於「確認」時追加到該既有記錄(不新建、不動表頭)。
+preset_subject: dict[str, str] = {}   # 傳照片前先講的「全部科目」
 append_target: dict[str, dict] = {}
 # 已按「➕追加」鈕、正在等使用者輸入費用單號的使用者
 awaiting_no: set = set()
@@ -310,7 +311,7 @@ def _summary_line(data: dict) -> str:
 
 def _clear(user_id: str):
     """清掉某使用者的全部暫存狀態(回到閒置 → 顯示選模式按鈕)。"""
-    for d in (pending, purpose, route, project, step, append_target):
+    for d in (pending, purpose, route, project, step, append_target, preset_subject):
         d.pop(user_id, None)
     active_entry.discard(user_id)
     awaiting_no.discard(user_id)
@@ -360,8 +361,10 @@ def _travel_add_photo(user_id: str, data: dict) -> str:
     n = len(items)
     if user_id not in step:
         step[user_id] = "project"
+        _skip_filled(user_id)             # 傳照片前就講過的表頭不再問
         return (f"已辨識第 1 筆:{_summary_line(data)}\n"
-                "(本趟還有單據可隨時再拍給我,會併入同一張)\n\n" + QUESTIONS["project"])
+                "(本趟還有單據可隨時再拍給我,會併入同一張)\n\n" + _ask_current(user_id)
+                + ("\n\n" + TRAVEL_TIP if step[user_id] != "ready" else ""))
     return f"已加入第 {n} 筆:{_summary_line(data)}\n\n" + _ask_current(user_id)
 
 
@@ -475,14 +478,17 @@ def _advance_add_photo(user_id: str, data: dict) -> str:
     data["品名"] = data.get("摘要")   # OCR 品名留作建議
     data["摘要"] = None               # 摘要改由問答填
     data["科目"] = None
+    _apply_preset(user_id, data)
     items = pending.setdefault(user_id, [])
     items.append(data)
     n = len(items)
     st = step.get(user_id)
     head = f"{'已辨識' if st is None else '已加入'}第 {n} 筆:{_dm_summary(data)}\n\n"
     if st is None:
+        if project.get(user_id):               # 專案已先講過 → 直接問科目/核對
+            return "代墊款模式。" + head + _dm_advance_to_next(user_id)
         step[user_id] = "dm_project"           # 第一張 → 先問專案
-        return "代墊款模式。" + head + _dm_project_question()
+        return "代墊款模式。" + head + _dm_project_question() + "\n\n" + BATCH_TIP
     if st in ("dm_project", "dm_subject", "dm_memo"):
         # 第一次提示已在上一則送出。補傳只回短收據，不重複刷同一題。
         if n > 1:
@@ -553,6 +559,7 @@ def _append_add_photo(user_id: str, data: dict) -> str:
         data["品名"] = data.get("摘要")
         data["摘要"] = None
         data["科目"] = None
+        _apply_preset(user_id, data)
         items = pending.setdefault(user_id, [])
         items.append(data)
         head = f"已加入第 {len(items)} 筆:{_dm_summary(data)}\n\n"
@@ -759,15 +766,36 @@ def _draft_can_submit(user_id: str) -> bool:
 _HEADER_PREFIX = ("專案", "事由", "出差事由", "地點", "起訖")
 
 
+BATCH_TIP = "💬 也可以一次講完,例如「嘉義農再,全部特支,摘要照品名」。"
+TRAVEL_TIP = "💬 也可以一次講完,例如「嘉義農再,拜訪客戶,台南到台北」。"
+
+
+def _apply_preset(user_id: str, item: dict):
+    """傳照片前講過「都是某科目」→ 新單據直接帶入。"""
+    if preset_subject.get(user_id):
+        item["科目"] = preset_subject[user_id]
+        item["摘要"] = item.get("品名")
+
+
+def _skip_filled(user_id: str):
+    """出差問答:已經有答案的題目跳過。"""
+    for cur, nxt, store in (("project", "purpose", project), ("purpose", "route", purpose),
+                            ("route", "ready", route)):
+        if step.get(user_id) == cur and store.get(user_id):
+            step[user_id] = nxt
+
+
 def _should_try_nl(user_id: str, text: str) -> bool:
     """固定指令都沒比對到時,這句話要不要交給 Claude 理解。"""
-    if not pending.get(user_id) or text in SKIP_WORDS or text in MEMO_SAME:
+    if text in SKIP_WORDS or text in MEMO_SAME:
         return False
-    if text.startswith(_HEADER_PREFIX) and not nl_edit.HINT_RE.search(text):
-        return False                      # 「專案 …」等既有寫法照舊處理
+    if not pending.get(user_id):
+        return user_id in active_entry    # 進了模式、還沒傳單據 → 可先講專案/科目
+    complex_ = bool(nl_edit.HINT_RE.search(text) or nl_edit.COMPOUND_RE.search(text))
     if step.get(user_id) in (None, "ready"):
-        return True
-    return bool(nl_edit.HINT_RE.search(text))
+        # 「專案 …」等既有寫法照舊處理
+        return complex_ if text.startswith(_HEADER_PREFIX) else True
+    return complex_ or len(text) > 12
 
 
 def _nl_context(user_id: str) -> dict:
@@ -780,7 +808,8 @@ def _nl_context(user_id: str) -> dict:
         items.append(row)
     ctx = {"模式": "代墊款" if is_advance else "出差", "明細": items,
            "專案": project.get(user_id),
-           "目前正在問": _dm_ask_current(user_id) if is_advance else _ask_current(user_id)}
+           "目前正在問": (("尚未傳單據" if not items else
+                        _dm_ask_current(user_id) if is_advance else _ask_current(user_id)))}
     if not is_advance:
         ctx.update({"出差事由": purpose.get(user_id), "起訖地點": route.get(user_id)})
     return ctx
@@ -789,6 +818,7 @@ def _nl_context(user_id: str) -> dict:
 def _nl_apply(user_id: str, actions: list) -> str:
     """依序套用動作(沿用固定指令的檢查),最後回一次最新狀態。不寫 Ragic。"""
     is_advance = mode.get(user_id) == "advance"
+    had_items = bool(pending.get(user_id))
     notes, header_set = [], set()
     # 先改、後刪;刪除由大到小,筆號才不會跑掉
     edits = [a for a in actions if a["op"] != "remove"]
@@ -819,6 +849,17 @@ def _nl_apply(user_id: str, actions: list) -> str:
                 header_set.add(key)
                 notes.append(f"{label}改為「{value}」。")
             continue
+        if not had_items:
+            if op == "set_all_subject" and is_advance:
+                chosen, problem = _draft_match_subject(value)
+                if chosen:
+                    preset_subject[user_id] = chosen
+                notes.append(f"之後傳的單據科目都帶「{chosen}」,摘要沿用辨識品名。" if chosen else problem)
+            else:
+                notes.append("還沒有單據,這項等傳照片後再講。")
+            continue
+        if op == "set_memo" and value in MEMO_SAME and 0 < n <= len(pending[user_id]):
+            value = pending[user_id][n - 1].get("品名") or "代墊款"
         if op == "set_all_subject":
             cmd = f"全部科目 {value}"
         else:
@@ -842,9 +883,9 @@ def _nl_apply(user_id: str, actions: list) -> str:
     # 剛好答掉目前正在問的題目 → 往下一題
     if step.get(user_id) == "dm_project" and "project" in header_set:
         step[user_id] = "dm_subject"
-    for cur, nxt in (("project", "purpose"), ("purpose", "route"), ("route", "ready")):
-        if step.get(user_id) == cur and cur in header_set:
-            step[user_id] = nxt
+    _skip_filled(user_id)
+    if not had_items:
+        return "\n".join(notes) + "\n\n好,接著傳單據照片吧。"
     return "\n".join(notes) + "\n\n" + _draft_after_change(user_id)
 
 
@@ -852,12 +893,17 @@ def _nl_flow(reply_token: str, user_id: str, text: str):
     try:
         res = nl_edit.parse(claude, MODEL, text, _nl_context(user_id))
         print(f"[自然語言] {text!r} → {res}", flush=True)
-        if not pending.get(user_id):
+        if not pending.get(user_id) and user_id not in active_entry:
             msg = "草稿已經不在了,這次沒有修改。"
+        elif not res["is_edit"] and step.get(user_id) == "ready":
+            # 已到核對畫面:無關的話不能被當成事由/起訖寫進草稿
+            msg = "草稿沒有變更。要送出請回「確認」,要修改直接講就好。"
         elif not res["is_edit"]:
-            msg = _answer(user_id, text)          # 不是修改 → 照原本的問答處理
+            msg = _answer(user_id, text)          # 與草稿無關 → 照原本的問答處理
         elif res["actions"]:
             msg = _nl_apply(user_id, res["actions"])
+            if res["question"]:
+                msg += "\n\n" + res["question"]
         else:
             msg = (res["question"] or "不確定要改哪裡,可以再說清楚一點嗎?") + "\n(草稿沒有變更)"
     except Exception:
@@ -869,7 +915,14 @@ def _nl_flow(reply_token: str, user_id: str, text: str):
 def _answer(user_id: str, text: str) -> str:
     if mode.get(user_id) == "advance":
         return _dm_handle_answer(user_id, text)
-    return _handle_answer(user_id, text)
+    before = step.get(user_id)
+    msg = _handle_answer(user_id, text)
+    after = step.get(user_id)
+    if before != after:
+        _skip_filled(user_id)
+        if step.get(user_id) != after:        # 下一題已經答過 → 改問再下一題
+            msg = msg.split("\n\n")[0] + "\n\n" + _ask_current(user_id)
+    return msg
 
 
 def process_image(message_id: str, reply_token: str, user_id: str):
@@ -1035,13 +1088,13 @@ def handle_text(event):
         mode[user_id] = "travel"
         _clear(user_id)
         active_entry.add(user_id)
-        reply(event.reply_token, "已切換到【出差/差旅費】模式。拍單據開始,我會問專案/事由/起訖。", user_id)
+        reply(event.reply_token, "已切換到【出差/差旅費】模式。傳單據照片開始;專案、事由、起訖可以用一句話講完(先講後傳也行)。", user_id)
         return
     if idle and text in ("代墊款", "代墊", "代墊金"):
         mode[user_id] = "advance"
         _clear(user_id)
         active_entry.add(user_id)
-        reply(event.reply_token, "已切換到【代墊款】模式。拍單據開始,每筆我會問你科目、最後問專案/用途。", user_id)
+        reply(event.reply_token, "已切換到【代墊款】模式。傳單據照片開始;專案、科目、摘要可以用一句話批次講完(例:「嘉義農再,全部特支,摘要照品名」)。", user_id)
         return
 
     # ---- 追加:按「➕追加」鈕(或打「追加」)→ 列出近期單號讓他點選(也可直接貼單號)----
