@@ -30,6 +30,7 @@ load_dotenv()
 import ragic  # noqa: E402  須在 load_dotenv() 之後 import 才讀得到 RAGIC_* 環境變數
 import ragic_fields as RF  # noqa: E402
 import users  # noqa: E402  使用者身分(首次登記)
+import nl_edit  # noqa: E402  自然語言修改草稿
 
 LINE_CHANNEL_SECRET = os.environ["LINE_CHANNEL_SECRET"]
 LINE_CHANNEL_ACCESS_TOKEN = os.environ["LINE_CHANNEL_ACCESS_TOKEN"]
@@ -641,7 +642,7 @@ def _draft_edit_help(user_id: str) -> str:
     examples = "「改第 1 筆金額 240」、「移除第 2 筆」"
     if is_advance:
         examples += "、「改第 1 筆科目 特支」、「改第 1 筆摘要 停車費」"
-    return f"目前草稿（{len(items)} 筆）：\n{rows}\n\n例如：{examples}。"
+    return f"目前草稿（{len(items)} 筆）：\n{rows}\n\n例如：{examples}。\n也可以直接用講的,例如「第一筆打錯了,是 350」。"
 
 
 def _draft_after_change(user_id: str) -> str:
@@ -752,6 +753,123 @@ def _draft_can_submit(user_id: str) -> bool:
             all(item.get("科目") and item.get("摘要") for item in items)
         )
     )
+
+
+# ===================== 自然語言修改草稿 =====================
+_HEADER_PREFIX = ("專案", "事由", "出差事由", "地點", "起訖")
+
+
+def _should_try_nl(user_id: str, text: str) -> bool:
+    """固定指令都沒比對到時,這句話要不要交給 Claude 理解。"""
+    if not pending.get(user_id) or text in SKIP_WORDS or text in MEMO_SAME:
+        return False
+    if text.startswith(_HEADER_PREFIX) and not nl_edit.HINT_RE.search(text):
+        return False                      # 「專案 …」等既有寫法照舊處理
+    if step.get(user_id) in (None, "ready"):
+        return True
+    return bool(nl_edit.HINT_RE.search(text))
+
+
+def _nl_context(user_id: str) -> dict:
+    is_advance = mode.get(user_id) == "advance"
+    keys = ("品名", "科目", "摘要") if is_advance else ("類別", "支出項目", "起點", "終點")
+    items = []
+    for i, d in enumerate(pending.get(user_id, []), 1):
+        row = {"index": i, "金額": _money(d), "日期": d.get("日期")}
+        row.update({k: d.get(k) for k in keys})
+        items.append(row)
+    ctx = {"模式": "代墊款" if is_advance else "出差", "明細": items,
+           "專案": project.get(user_id),
+           "目前正在問": _dm_ask_current(user_id) if is_advance else _ask_current(user_id)}
+    if not is_advance:
+        ctx.update({"出差事由": purpose.get(user_id), "起訖地點": route.get(user_id)})
+    return ctx
+
+
+def _nl_apply(user_id: str, actions: list) -> str:
+    """依序套用動作(沿用固定指令的檢查),最後回一次最新狀態。不寫 Ragic。"""
+    is_advance = mode.get(user_id) == "advance"
+    notes, header_set = [], set()
+    # 先改、後刪;刪除由大到小,筆號才不會跑掉
+    edits = [a for a in actions if a["op"] != "remove"]
+    removes = sorted({a["index"] for a in actions if a["op"] == "remove"}, reverse=True)
+    for a in edits:
+        op, n, value = a["op"], a["index"], " ".join(str(a["value"]).split())
+        if op in ("set_project", "set_purpose", "set_route"):
+            if append_target.get(user_id):
+                notes.append("追加模式不能改表頭(專案/事由/起訖)。")
+            elif not value:
+                notes.append("沒有聽到要改成什麼。")
+            elif op == "set_project":
+                cands, chosen = ragic.match_project(value, _key(user_id))
+                if chosen:
+                    project[user_id] = chosen
+                    header_set.add("project")
+                    notes.append(f"專案改為「{chosen}」。")
+                elif cands:
+                    notes.append("找到多個相近專案,請講更精確:\n" + "\n".join(f"  ・{c}" for c in cands))
+                else:
+                    notes.append(f"查無相近專案「{value}」。")
+            elif is_advance:
+                notes.append("代墊款沒有出差事由和起訖地點。")
+            else:
+                store, key, label = ((purpose, "purpose", "事由") if op == "set_purpose"
+                                     else (route, "route", "起訖地點"))
+                store[user_id] = value
+                header_set.add(key)
+                notes.append(f"{label}改為「{value}」。")
+            continue
+        if op == "set_all_subject":
+            cmd = f"全部科目 {value}"
+        else:
+            field = {"set_amount": "金額", "set_subject": "科目", "set_memo": "摘要"}[op]
+            cmd = f"改第 {n} 筆{field} {value}"
+        items = pending.get(user_id, [])
+        old = _money(items[n - 1]) if op == "set_amount" and 0 < n <= len(items) else None
+        result = _draft_command(user_id, cmd)
+        note = result.split("\n\n")[0] if result else f"第 {n} 筆沒有改到,請換個說法。"
+        if old and "已改為" in note:
+            note += f"(原為 {old})"
+        notes.append(note)
+    for n in removes:
+        items = pending.get(user_id, [])
+        if 0 < n <= len(items):
+            gone = items.pop(n - 1)
+            summary = _dm_summary if is_advance else _summary_line
+            notes.append(f"已移除第 {n} 筆:{summary(gone)}")
+        else:
+            notes.append(f"沒有第 {n} 筆。")
+    # 剛好答掉目前正在問的題目 → 往下一題
+    if step.get(user_id) == "dm_project" and "project" in header_set:
+        step[user_id] = "dm_subject"
+    for cur, nxt in (("project", "purpose"), ("purpose", "route"), ("route", "ready")):
+        if step.get(user_id) == cur and cur in header_set:
+            step[user_id] = nxt
+    return "\n".join(notes) + "\n\n" + _draft_after_change(user_id)
+
+
+def _nl_flow(reply_token: str, user_id: str, text: str):
+    try:
+        res = nl_edit.parse(claude, MODEL, text, _nl_context(user_id))
+        print(f"[自然語言] {text!r} → {res}", flush=True)
+        if not pending.get(user_id):
+            msg = "草稿已經不在了,這次沒有修改。"
+        elif not res["is_edit"]:
+            msg = _answer(user_id, text)          # 不是修改 → 照原本的問答處理
+        elif res["actions"]:
+            msg = _nl_apply(user_id, res["actions"])
+        else:
+            msg = (res["question"] or "不確定要改哪裡,可以再說清楚一點嗎?") + "\n(草稿沒有變更)"
+    except Exception:
+        print("[自然語言理解失敗]\n" + traceback.format_exc(), flush=True)
+        msg = "這句我暫時處理不了,草稿沒有變更。請回「修改明細」看固定寫法,或稍後再說一次。"
+    reply(reply_token, msg, user_id)
+
+
+def _answer(user_id: str, text: str) -> str:
+    if mode.get(user_id) == "advance":
+        return _dm_handle_answer(user_id, text)
+    return _handle_answer(user_id, text)
 
 
 def process_image(message_id: str, reply_token: str, user_id: str):
@@ -987,10 +1105,12 @@ def handle_text(event):
         else:
             _clear(user_id)
             reply(event.reply_token, "目前沒有待確認的資料。", user_id)
-    elif mode.get(user_id) == "advance":
-        reply(event.reply_token, _dm_handle_answer(user_id, text), user_id)
+    elif _should_try_nl(user_id, text):
+        threading.Thread(
+            target=_nl_flow, args=(event.reply_token, user_id, text), daemon=True,
+        ).start()
     else:
-        reply(event.reply_token, _handle_answer(user_id, text), user_id)
+        reply(event.reply_token, _answer(user_id, text), user_id)
 
 
 def _handle_answer(user_id: str, text: str) -> str:
