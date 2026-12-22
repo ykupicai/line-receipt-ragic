@@ -1,7 +1,7 @@
 fastapi
 uvicorn[standard]
 line-bot-sdk
-anthropic
+anthropic>=2.16.0
 requests
 python-dotenv
 openpyxl

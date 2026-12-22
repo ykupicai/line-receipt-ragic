@@ -40,8 +40,7 @@ handler = WebhookHandler(LINE_CHANNEL_SECRET)
 claude = anthropic.Anthropic()
 app = FastAPI()
 
-# 用便宜的模型先試;想更省可換 "claude-haiku-4-5-20251001"
-MODEL = "claude-sonnet-4-6"
+MODEL = "claude-sonnet-5-6"
 
 EXTRACT_PROMPT = """你是出差單據辨識助手。請看這張圖片(可能是高鐵票、捷運票、計程車收據、機票、住宿發票、雜費收據等),
 只回傳一個 JSON 物件,不要任何其他文字、不要 markdown 標記。欄位如下:
@@ -100,9 +99,12 @@ def extract_receipt(image_bytes: bytes, prompt: str = EXTRACT_PROMPT) -> dict:
     last_err = None
     for attempt in range(_MAX_TRIES):
         try:
-            msg = claude.messages.create(
+            msg = claude.beta.messages.create(
                 model=MODEL,
-                max_tokens=600,
+                max_tokens=4000,                  # 思考與 JSON 共用這個上限
+                output_config={"effort": "low"},
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",              # 安全機制誤擋時自動改由備援模型辨識
                 messages=[{
                     "role": "user",
                     "content": [
@@ -112,6 +114,8 @@ def extract_receipt(image_bytes: bytes, prompt: str = EXTRACT_PROMPT) -> dict:
                     ],
                 }],
             )
+            if msg.stop_reason != "end_turn":     # 被截斷或拒答時明確報錯,不要拿半截 JSON 去解析
+                raise ValueError(f"辨識未完成(stop_reason={msg.stop_reason}),請重拍或重傳這張單據")
             text = "".join(b.text for b in msg.content if b.type == "text").strip()
             text = text.replace("```json", "").replace("```", "").strip()
             return json.loads(text)
